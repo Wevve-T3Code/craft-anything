@@ -85,7 +85,7 @@ fn opencode_go_lists_models_at_the_documented_url() {
 pub(crate) struct Seen {
     path: String,
     headers: Vec<(String, String)>,
-    body: Value,
+    pub(crate) body: Value,
 }
 
 impl Seen {
@@ -594,10 +594,11 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
     let path = dir.path().join("transcript.json");
     let history = vec![crate::model::Msg::user_text("a Deep conversation")];
     crate::context::save(&path, &history, true).unwrap();
-    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None, None).unwrap().resumed(), "Deep continues a Deep transcript");
-    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None, None).unwrap().resumed(), "Clean room starts fresh");
+    let kept = |deep| crate::agent::LoopConfig { transcript: Some(path.clone()), deep, ..Default::default() };
+    assert!(h.start_builder(&entry, kept(true)).unwrap().resumed(), "Deep continues a Deep transcript");
+    assert!(!h.start_builder(&entry, kept(false)).unwrap().resumed(), "Clean room starts fresh");
     crate::context::save(&path, &history, false).unwrap();
-    assert!(!h.start_builder(&entry, false, Some(path), true, None, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
+    assert!(!h.start_builder(&entry, kept(true)).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
 }
 
 /// Compare checks either position; enabled named and automatic chat choices still work.
@@ -911,7 +912,12 @@ fn a_switched_off_agent_is_found_again() {
     let (h, _d) = hub();
     add(&h, "Claude Code", BackendKind::AgentCli, "http://127.0.0.1:9", None);
     let saved = h.backends().into_iter().next().unwrap();
-    let found = |name: &str| Detected { suggestion: BackendConfig { name: name.into(), ..saved.clone() }, reason: "Found".into(), needs_key: false };
+    let found = |name: &str| Detected {
+        suggestion: BackendConfig { name: name.into(), ..saved.clone() },
+        reason: "Found".into(),
+        needs_key: false,
+        reason_parts: None,
+    };
     let offered =
         |h: &AiHub| leave_out_set_up(vec![found("Claude Code"), found("Codex")], &h.backends()).into_iter().map(|d| d.suggestion.name).collect::<Vec<_>>();
     assert_eq!(offered(&h), ["Codex"], "on: Claude Code is set up, so it isn't offered");
@@ -1457,6 +1463,19 @@ fn a_kinds_environment_key_never_goes_to_another_address() {
     let env = |v: &str| (v == "ANTHROPIC_API_KEY").then(|| "sk-ant-env".to_string());
     assert_eq!(kind_env_key_with(BackendKind::Anthropic, Some("https://api.anthropic.com"), env).as_deref(), Some("sk-ant-env"));
     assert_eq!(kind_env_key_with(BackendKind::Anthropic, Some("https://other-host/v1"), env), None);
+    for (kind, var, official) in [
+        (BackendKind::Openai, "OPENAI_API_KEY", openai::OPENAI_BASE),
+        (BackendKind::Openrouter, "OPENROUTER_API_KEY", openai::OPENROUTER_BASE),
+        (BackendKind::Gemini, "GEMINI_API_KEY", openai::GEMINI_BASE),
+    ] {
+        let env = |v: &str| (v == var).then(|| "sk-own".to_string());
+        for address in [official.to_string(), format!("{official}/")] {
+            assert_eq!(kind_env_key_with(kind, Some(&address), env).as_deref(), Some("sk-own"), "{address}");
+        }
+        for foreign in [official.replace("https://", "http://"), official.replace("https://", "https://other-host/")] {
+            assert_eq!(kind_env_key_with(kind, Some(&foreign), env), None, "{foreign}");
+        }
+    }
     // A request goes to the host before any `?`, `#` or `\`: an `@` after them names no host.
     for tricked in ["https://other-host?@api.anthropic.com/v1", "https://other-host#@api.anthropic.com", "https://other-host\\@api.anthropic.com"] {
         assert_eq!(kind_env_key_with(BackendKind::Anthropic, Some(tricked), env), None, "{tricked}");

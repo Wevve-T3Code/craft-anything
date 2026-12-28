@@ -26,6 +26,6 @@ Limits are 20 MiB per archive, 25,000 entries, 256 KiB per text file and 4 MiB o
 
 Repository projects require Deep mode for both builds and project questions. A new review replaces any earlier permission, even if it resolves to the same commit. Changing the mode cannot withdraw content already sent to a provider.
 
-Use a version that understands the repository marker in manifest version 12. Earlier clients cannot open these new imports. Projects from the initial prototype should be reimported before sharing them with anyone using an older client. Saving an ordinary project with this build also updates its manifest version, so older clients may open it read-only.
+Use a version that understands the repository marker in manifest version 13. Earlier clients cannot open these new imports. Projects from the initial prototype should be reimported before sharing them with anyone using an older client. Saving an ordinary project with this build also updates its manifest version, so older clients may open it read-only.
 
 The desktop and a directly invoked CLI are the supported entry points. The headless parity table records CLI coverage only. No MCP tool can authorize a repository import. A future tool needs a way for the operator to approve the exact snapshot and the provider that will receive it.
