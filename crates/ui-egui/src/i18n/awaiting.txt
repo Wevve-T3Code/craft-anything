@@ -285,3 +285,4 @@ The repository review changed. Start again.
 The selected AI is unavailable. Choose another AI and review the repository again.
 Wait for repository AI approval and try again.
 {name} is unavailable. Choose another AI and confirm again.
+Built by: {choice}
