@@ -74,12 +74,22 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
 // ---- controller -------------------------------------------------------------------------------
 
 /// Keep the saved recipient for repository projects, even if it is now unavailable.
-/// The run will report the missing backend instead of sending source to a fallback.
-fn project_backend(app: &mut CraftApp, ws: &Workspace) -> Option<String> {
+/// The run will report the missing backend instead of sending source to a fallback or to
+/// whichever local server answers. The result is [`CraftApp::build_with`]'s.
+fn project_backend(app: &mut CraftApp, ws: &Workspace) -> Option<Option<String>> {
     if ws.manifest.start_files == [rebuild::repository::FILE] && ws.manifest.builder.is_some() {
-        return ws.manifest.builder.clone();
+        return Some(ws.manifest.builder.clone());
     }
-    app.builder_backend(ws.manifest.builder.as_deref())
+    app.build_with(ws.manifest.builder.as_deref())
+}
+
+/// A build waiting for its builder to be chosen off the window thread.
+pub(crate) struct PendingBuilder {
+    pub job: u64,
+    pub ws: Workspace,
+    pub opts: RunOptions,
+    /// The open project: the screen moves to it when the choice comes back.
+    pub foreground: bool,
 }
 
 impl CraftApp {
@@ -158,7 +168,11 @@ impl CraftApp {
         {
             return self.toast(tr("The selected AI is unavailable. Choose another AI and review the repository again."), true);
         }
-        let Some(backend) = self.builder_backend(draft.ai.as_deref()) else { return self.need_builder(true) };
+        let Some(backend) = self.build_with(draft.ai.as_deref()) else { return self.need_builder(true) };
+        // A reviewed repository goes to the AI that was approved, never to one chosen later.
+        if draft.repository.is_some() && backend.is_none() {
+            return self.toast(tr("The selected AI is unavailable. Choose another AI and review the repository again."), true);
+        }
         // Make's pictures are still being checked: start once they are in.
         if self.pending_make_checks > 0 {
             // Retain this draft. Editing Make while the checks run cancels the deferred Start (the
@@ -204,7 +218,7 @@ impl CraftApp {
                 budget,
                 build_budget,
                 generate_assets: generate,
-                builder: if draft.repository.is_some() { Some(backend.as_str()) } else { draft.ai.as_deref() },
+                builder: if draft.repository.is_some() { backend.as_deref() } else { draft.ai.as_deref() },
             };
             let created = if let Some(repo) = &draft.repository {
                 repo.snapshot.as_ref().ok_or_else(|| tr("Check the repository first."))?.create_pending(
@@ -243,7 +257,15 @@ impl CraftApp {
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    pub(crate) fn created(&mut self, ws: Workspace, draft: &MakeDraft, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+    pub(crate) fn created(
+        &mut self,
+        ws: Workspace,
+        draft: &MakeDraft,
+        backend: Option<String>,
+        pictures: Option<String>,
+        attached: bool,
+        saved_feed: Vec<FeedItem>,
+    ) {
         let changed = self.review_changed(draft);
         self.confirming = None;
         // A project in a folder of its own stays in the list.
@@ -279,7 +301,7 @@ impl CraftApp {
         // the person to send later, because a second start can't run beside it.
         if self.runs.is_running(&root) || self.runs.position(&root).is_some() {
             self.read_conversation(&ws);
-            self.start_run(ws, Some(backend), message, None, Vec::new());
+            self.start_run(ws, backend, message, None, Vec::new());
             return;
         }
         // An attached project uses the builder it saved; a new one uses the one Make was started with.
@@ -299,7 +321,7 @@ impl CraftApp {
         } else {
             self.state.feed = vec![FeedItem::User(UserItem::Text(request.clone()))];
         }
-        self.start_run(ws, Some(backend), message.clone(), message, Vec::new());
+        self.start_run(ws, backend, message.clone(), message, Vec::new());
         // Keep an edited draft; clear it only once this request is running or queued.
         if draft.same_review(&self.state.make)
             && self.state.make.request.trim() == request
@@ -375,6 +397,10 @@ impl CraftApp {
     }
 
     fn start_run_with(&mut self, ws: Workspace, opts: RunOptions) {
+        if self.defers_builder_choice(&ws, &opts) {
+            self.choose_builder(ws, opts, true);
+            return;
+        }
         self.preview = None;
         self.state.screen = Screen::Project;
         let started = self.launch(ws.clone(), opts);
@@ -409,6 +435,50 @@ impl CraftApp {
             self.read_conversation(&ws);
         }
         self.refresh_projects();
+    }
+
+    /// An unnamed local-first build has to see which server answers. That opens TCP connections,
+    /// and an SSH tunnel when the server is on another computer, so it runs on a worker. The
+    /// window reads the name and only then starts the run.
+    fn defers_builder_choice(&self, ws: &Workspace, opts: &RunOptions) -> bool {
+        opts.backend.is_none() && self.hub.config().local_first && rebuild::project_builder(&self.hub.config(), ws).is_none()
+    }
+
+    fn choose_builder(&mut self, ws: Workspace, opts: RunOptions, foreground: bool) {
+        let root = ws.root.clone();
+        if self.pending_builder.iter().any(|p| p.ws.root == root) {
+            return;
+        }
+        let cfg = self.hub.config();
+        let job = self.jobs.spawn(tr("Choose a builder"), false, move |_| {
+            let entry = rebuild::builder_backend(&cfg, None).map_err(|e| e.for_people())?;
+            Ok(Done::BuilderChosen { name: entry.config.name })
+        });
+        self.pending_builder.push(PendingBuilder { job, ws, opts, foreground });
+    }
+
+    pub(crate) fn finish_builder_choice(&mut self, pending: PendingBuilder, name: Result<String, String>) {
+        let PendingBuilder { ws, mut opts, foreground, .. } = pending;
+        match name {
+            Ok(name) => {
+                opts.backend = Some(name);
+                if foreground {
+                    self.start_run_with(ws, opts);
+                } else if let Err(e) = self.launch(ws, opts) {
+                    self.toast(e.message, true);
+                }
+            }
+            Err(message) => {
+                if foreground {
+                    self.preview = None;
+                    self.state.screen = Screen::Project;
+                    self.workspace = Some(ws);
+                    self.state.feed.push(FeedItem::Error { message, remediation: None, log: None });
+                } else {
+                    self.toast(message, true);
+                }
+            }
+        }
     }
 
     /// Show a project: a building one's conversation comes from its run, any other's from what
@@ -517,7 +587,7 @@ impl CraftApp {
             Err(e) => return self.toast(e.for_people(), true),
         };
         let Some(backend) = project_backend(self, &ws) else { return self.need_builder(false) };
-        let opts = RunOptions { continuing: true, ..self.run_options(Some(backend), None, None, Vec::new()) };
+        let opts = RunOptions { continuing: true, ..self.run_options(backend, None, None, Vec::new()) };
         self.start_run_with(ws, opts);
     }
 
@@ -901,8 +971,10 @@ impl CraftApp {
                 // Another project's notes start its next run in the background.
                 let Some(ws) = current else { continue };
                 let Some(backend) = project_backend(self, &ws) else { continue };
-                let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
-                if let Err(e) = self.launch(ws, opts) {
+                let opts = RunOptions { carried_notes, ..self.run_options(backend, Some(message), Some(shown), pictures) };
+                if self.defers_builder_choice(&ws, &opts) {
+                    self.choose_builder(ws, opts, false);
+                } else if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
             }
@@ -1590,15 +1662,15 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             let checked = craft_anything_ai::cli_agents::adapter_for(&b.model).remote_billing_check();
             Some(trf(
                 if checked {
-                    "{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+                    "{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be read asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold."
                 } else {
-                    "{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+                    "{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. With no limit set, builds go on without asking. With a limit set, a build asks first whether to go on without this limit, or stops under Auto mode."
                 },
                 &[("builder", &b.name)],
             ))
         }
         craft_anything_ai::Billing::AgentSignIn => Some(trf(
-            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.",
+            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; an agent that takes a budget cap also stops itself at what is left. Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be told asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold.",
             &[("builder", &b.name)],
         )),
         craft_anything_ai::Billing::OwnServer => {
@@ -3443,7 +3515,7 @@ impl CraftApp {
             Err(e) => return self.toast(e.for_people(), true),
         };
         let Some(backend) = project_backend(self, &ws) else { return self.need_builder(false) };
-        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
+        let opts = RunOptions { carried_notes, ..self.run_options(backend, message, shown, pictures) };
         self.start_run_with(ws, opts);
     }
 }
@@ -3594,7 +3666,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
         let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if initialized {
                     // As wide as the panel is inside its margins. Compared with that number: egui
@@ -3640,7 +3712,7 @@ mod tests {
         let job = app.limit_jobs[COMMAND_LIMIT_TOOL];
         let shown = ws.clone();
         let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().build_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if initialized {
                     limits_card(app, ui, &shown);
@@ -3767,7 +3839,14 @@ mod tests {
                 }
                 starter(hub, ws, opts)
             }));
-            app.created(ws.clone(), &MakeDraft { request: "Add search".into(), ..Default::default() }, "Agent".into(), None, true, feed::for_display(&ws));
+            app.created(
+                ws.clone(),
+                &MakeDraft { request: "Add search".into(), ..Default::default() },
+                Some("Agent".into()),
+                None,
+                true,
+                feed::for_display(&ws),
+            );
             let old_job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
             let old_read = wait_for_job(&mut app, old_job);
             // Exercise the locale-refresh route without changing the process-wide catalog
@@ -4110,7 +4189,7 @@ mod tests {
                 let other = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
                 app.runs.start(&app.hub, other, RunOptions::default()).unwrap();
             }
-            app.created(ws.clone(), &MakeDraft { request: "Add search".into(), ..Default::default() }, "Agent".into(), None, true, stale);
+            app.created(ws.clone(), &MakeDraft { request: "Add search".into(), ..Default::default() }, Some("Agent".into()), None, true, stale);
             settle_conversation(&mut app);
             assert!(
                 app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(answer), .. }
@@ -5194,6 +5273,25 @@ mod tests {
         assert!(!old.same_review(&current));
     }
 
+    /// An ordinary project leaves an unavailable builder to the local-first choice; a repository's
+    /// source must not go to a server the person never approved.
+    #[test]
+    fn repository_local_first_never_replaces_the_approved_builder() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut cfg = app.hub.config();
+        cfg.local_first = true;
+        app.hub.save_config(&cfg).unwrap();
+        let ordinary = Workspace::create_with(d.path(), "Notes", "Test", TargetRef::None, |m| m.builder = Some("Gone".into())).unwrap();
+        assert_eq!(project_backend(&mut app, &ordinary), Some(None));
+        let repo = Workspace::create_repository(d.path(), "Repo", "Test", |m| m.builder = Some("Gone".into()), b"{}").unwrap();
+        assert_eq!(project_backend(&mut app, &repo), Some(Some("Gone".into())));
+        app.workspace = Some(repo.clone());
+        app.continue_build();
+        assert!(app.pending_builder.is_empty(), "no server is probed for a repository project");
+        assert!(!app.runs.is_busy(&repo.root));
+    }
+
     #[test]
     fn repository_pending_approval_blocks_continue_send_and_carried_notes() {
         let d = tempfile::tempdir().unwrap();
@@ -5250,7 +5348,7 @@ mod tests {
         assert!(!draft.same_review(&current), "revoking consent alone invalidates the same snapshot");
         current.repository.as_mut().unwrap().job = Some(42);
         app.state.make = current.clone();
-        app.created(ws.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        app.created(ws.clone(), &draft, Some("test-backend".into()), None, false, Vec::new());
         assert_eq!(app.state.make, current);
         assert!(app.projects.iter().any(|p| p.root == ws.root), "the saved workspace must remain discoverable");
         let saved = Workspace::open(&ws.root).unwrap();
@@ -5262,7 +5360,7 @@ mod tests {
         assert!(!app.runs.is_running(&ws.root) && app.runs.position(&ws.root).is_none());
 
         app.state.make = draft.clone();
-        app.created(approved_ws.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        app.created(approved_ws.clone(), &draft, Some("test-backend".into()), None, false, Vec::new());
         let job = app.creating.unwrap();
         assert!(app.workspace.is_none());
         let done = wait_for_job(&mut app, job);
@@ -5283,7 +5381,7 @@ mod tests {
         let held = craft_anything_platform::fs::open_lock_file(&racing.root.join(craft_anything_engine::workspace::MANIFEST_LOCK), true).unwrap();
         held.try_lock().unwrap();
         app.state.make = draft.clone();
-        app.created(racing.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        app.created(racing.clone(), &draft, Some("test-backend".into()), None, false, Vec::new());
         let job = app.creating.unwrap();
         app.state.make = current;
         app.watch_confirmation();
@@ -5450,7 +5548,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         assert!(app.projects.is_empty());
-        app.created(ws.clone(), &MakeDraft { request: "A notes app".into(), ..Default::default() }, "test-backend".into(), None, false, Vec::new());
+        app.created(ws.clone(), &MakeDraft { request: "A notes app".into(), ..Default::default() }, Some("test-backend".into()), None, false, Vec::new());
         assert!(!app.projects.is_empty(), "project is added to app.projects immediately");
         assert_eq!(app.projects[0].root, ws.root);
     }
@@ -5501,7 +5599,7 @@ mod tests {
         cfg.upsert(BackendEntry { config: local, options: Default::default() });
         app.hub.save_config(&cfg).unwrap();
         // "Off" isn't a backend: the attached project must use the builder it saved instead.
-        app.created(ws.clone(), &MakeDraft { request: "add a jump".into(), ..Default::default() }, "Off".into(), None, true, feed::for_display(&ws));
+        app.created(ws.clone(), &MakeDraft { request: "add a jump".into(), ..Default::default() }, Some("Off".into()), None, true, feed::for_display(&ws));
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "earlier message")), "the saved feed is kept: {:?}", app.state.feed);
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "add a jump")), "the new request is appended: {:?}", app.state.feed);
         let saved_feed = craft_anything_ai::rebuild::feed::load(&ws);
@@ -5517,6 +5615,93 @@ mod tests {
         assert!(saved.generate_assets, "the saved asset setting is kept");
         assert_eq!(saved.stack, "Godot", "the saved stack is kept");
         app.runs.stop_all();
+    }
+
+    /// Choosing which local server answers opens ports, so the click returns before the run starts.
+    #[test]
+    fn an_unnamed_local_builder_is_chosen_off_the_window_thread() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let local = craft_anything_ai::BackendConfig {
+            name: "Lemonade".into(),
+            kind: craft_anything_ai::BackendKind::OpenaiCompatible,
+            model: "qwen".into(),
+            base_url: Some(format!("http://{}/v1", answering.local_addr().unwrap())),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![local.clone()];
+        let mut cfg = craft_anything_ai::AiConfig { local_first: true, ..Default::default() };
+        cfg.upsert(craft_anything_ai::BackendEntry { config: local, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        let seen = std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        let mut inner = craft_anything_ai::rebuild::StandIns::new().starter();
+        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            *seen_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opts.backend.clone();
+            inner(hub, ws, opts)
+        }));
+        app.workspace = Some(ws.clone());
+        app.continue_build();
+        assert_eq!(app.pending_builder.len(), 1, "the choice is still running when the click returns");
+        assert!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none(), "the run has not started on the window thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending_builder.len() == 1 && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_builder.is_empty(), "the window read the worker's choice");
+        assert_eq!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref(), Some("Lemonade"));
+        assert!(app.runs.is_running(&ws.root));
+    }
+
+    /// When no local server answers, the worker's choice is an error that names the servers it
+    /// tried, and no run starts with a server that did not answer.
+    #[test]
+    fn an_unnamed_local_builder_that_does_not_answer_is_reported_and_nothing_starts() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let local = craft_anything_ai::BackendConfig {
+            name: "Lemonade".into(),
+            kind: craft_anything_ai::BackendKind::OpenaiCompatible,
+            model: "qwen".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![local.clone()];
+        let mut cfg = craft_anything_ai::AiConfig { local_first: true, ..Default::default() };
+        cfg.upsert(craft_anything_ai::BackendEntry { config: local, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        let seen = std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        let mut inner = craft_anything_ai::rebuild::StandIns::new().starter();
+        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            *seen_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opts.backend.clone();
+            inner(hub, ws, opts)
+        }));
+        app.workspace = Some(ws.clone());
+        app.continue_build();
+        assert_eq!(app.pending_builder.len(), 1, "the choice is still running when the click returns");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending_builder.len() == 1 && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_builder.is_empty(), "the window read the worker's choice");
+        assert!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none(), "no run started");
+        assert!(!app.runs.is_running(&ws.root));
+        assert!(
+            app.state.feed.iter().any(|i| matches!(i, FeedItem::Error { message, .. } if message.contains("none of these answered: Lemonade"))),
+            "{:?}",
+            app.state.feed
+        );
     }
 }
 

@@ -48,6 +48,41 @@ pub fn ensure_dir(root: &Path) -> Result<PathBuf, ToolError> {
 #[derive(Debug, Clone)]
 pub struct InboxDir(pub PathBuf);
 
+/// Ask the person (through the session's inbox) to allow one consent-gated call of tool `name`.
+/// `None` when the session has no inbox. Used by our MCP server and by a build on an API model,
+/// so both ask the same way (#1938). `posted` runs once the card is in the inbox, before the wait:
+/// a build relays it to the app and the CLI there, since its own loop is the one waiting.
+///
+/// "Always for this project" is remembered in the project (the inbox's folder is the project's,
+/// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
+/// about again (#563: it was asked every time, whatever was chosen).
+pub fn ask_consent(engine: &crate::Engine, name: &str, why: &str, cancelled: &dyn Fn() -> bool, posted: &mut dyn FnMut()) -> Result<Option<bool>, ToolError> {
+    let Some(dir) = engine.session().ext.get::<InboxDir>() else { return Ok(None) };
+    let inbox = Inbox::new(dir.0.clone());
+    let kind = format!("tool:{name}");
+    let mut project = dir.0.parent().and_then(|root| crate::workspace::Workspace::open(root).ok());
+    if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
+        return Ok(Some(true));
+    }
+    let title = engine.registry().get(name).map(|s| s.title).unwrap_or(name);
+    let id = inbox.post(RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone()))?;
+    posted();
+    let answer = inbox.try_wait(&id, Duration::from_secs(30 * 60), cancelled)?;
+    let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
+    if allowed
+        && answer.is_some_and(|a| a.always)
+        && let Some(p) = project.as_mut()
+        && let Err(error) = p.set_person(|m| {
+            if !m.allowed_actions.contains(&kind) {
+                m.allowed_actions.push(kind);
+            }
+        })
+    {
+        crate::feed::note_approval_not_saved(p, &error);
+    }
+    Ok(Some(allowed))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
@@ -769,17 +804,13 @@ impl Activity {
         Activity { file: inbox.join(ACTIVITY).join(format!("{}-{}.txt", std::process::id(), next_counter())) }
     }
 
-    /// Keep one notice per approval kind until the next build clears the activity folder.
-    pub(crate) fn approval_refused(inbox: &Path, kind: crate::workspace::ActionKind) {
+    /// Keep one notice per approval kind until the next build clears the activity folder: why it
+    /// was refused (the project's own choice when `chosen`, else Auto mode's default) and how to
+    /// change that.
+    pub(crate) fn approval_refused(inbox: &Path, kind: crate::workspace::ActionKind, chosen: bool) {
         let path = inbox.join(ACTIVITY).join(format!("approval-{}.txt", kind.name()));
-        Self::write(
-            &path,
-            &format!(
-                "The builder was refused permission for {}. To ask before trying again, use Approvals or type /approvals {} ask.",
-                kind.what(),
-                kind.name()
-            ),
-        );
+        let why = if chosen { "This project's approvals refuse it. To be asked instead" } else { "Auto mode refuses this unless you choose otherwise" };
+        Self::write(&path, &format!("The builder was refused permission for {}. {why}: use Approvals, or type /approvals {} ask.", kind.what(), kind.name()));
     }
 
     /// Say `line`, in place of what this wait said before.

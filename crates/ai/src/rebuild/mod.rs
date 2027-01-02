@@ -834,6 +834,14 @@ fn configured_continues(args: &[String]) -> bool {
     args.iter().any(|a| a == "--continue" || a == "-c")
 }
 
+/// The original a project rebuilds, when it's on this computer, so the agent's tool server may read it.
+fn local_original(ws: &Workspace) -> Option<PathBuf> {
+    match &ws.manifest.target {
+        TargetRef::Local { path } => Some(path.clone()),
+        _ => None,
+    }
+}
+
 /// Refuse saved Claude Code arguments that would continue the project's Deep session in Clean
 /// room: a `--resume` of its id or a `--continue`/`-c` of the latest conversation bypasses the
 /// mode filter and carries what that session read.
@@ -1107,12 +1115,16 @@ impl Worker {
             (!session.clean_room(), session.config_dir(), session.shared_targets(), session.settings.build.command_limit_for(&ws.manifest))
         };
         refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
+        let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&self.keys, entry);
         Ok(CliSpec {
             builder: Some(Builder { investigation: Some(ws.investigation_dir()), inbox: ws.inbox_dir() }),
             deep,
             targets,
+            original: local_original(ws),
             logs: Some(crate::failure_log::dir_in(&config_dir)),
-            key: crate::cli_agents::acp::key_for(&self.keys, &entry.config.model, &entry.config.name, entry.config.kind),
+            key,
+            key_notice,
+            key_destination,
             cost_totals: Some(crate::cli_agents::claude_cost::path_in(&config_dir)),
             resume: ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string),
             preamble: Some(
@@ -1162,6 +1174,9 @@ impl Worker {
         let remote = remote_host.is_some();
         // What the agent's own sign-in check says it is billed to, when it says (R5.3).
         let mut agent_billing = None;
+        // An agent that authenticates with a key saved here is billed to that key whatever its own
+        // sign-in check says: the key is what it signs in with.
+        let saved_key_auth = api.is_none() && crate::cli_agents::acp::key_for(&self.keys, &entry).is_some();
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
             if let Some(host) = remote_host {
@@ -1199,6 +1214,9 @@ impl Worker {
                 }
                 agent_billing = status.and_then(|s| s.billing);
             }
+        }
+        if saved_key_auth {
+            agent_billing = Some(crate::Billing::ApiKey);
         }
         self.attach(ws)?;
         let run_deep = !self.engine.session().clean_room();
@@ -1241,7 +1259,12 @@ impl Worker {
         }
         // A spending limit can't hold a remote agent whose billing stayed unknown. Say which kind
         // of unknown it is: an adapter that never asks, or a check that couldn't read the answer.
-        let billing_known = matches!(agent_billing, Some(crate::Billing::ApiKey | crate::Billing::Subscription));
+        // A key the agent signs in with is what it is billed to, but ACP keeps no usage totals for it, so
+        // what it cost isn't known to the limit: the person decides before its first turn.
+        let billing_known = matches!(agent_billing, Some(crate::Billing::ApiKey | crate::Billing::Subscription)) && !saved_key_auth;
+        // Under a project limit, a coding agent whose billing isn't known waits for the person's
+        // choice to go on without the limit, before its first turn (see `hold_spending_limit`).
+        self.spend.billing_unknown = api.is_none() && !billing_known;
         if api.is_none() && remote && ws.manifest.build_budget().is_some() && !billing_known {
             let checked = opts.adapters.for_backend(&entry.config.model, &entry.options).remote_billing_check();
             self.emit(RunEvent::Agent(AgentEvent::Status { text: if checked { REMOTE_UNCHECKED } else { REMOTE_UNHELD }.into() }));
@@ -1842,6 +1865,10 @@ impl Worker {
                 Some((_, None)) => return Ok(()),
                 Some((limit, Some(to))) => Self::raise_limit(ws, limit, to)?,
                 None => {
+                    if matches!(spend, spending::Spend::BillingUnknown { .. }) {
+                        // Allowed: the build goes on without the limit for the rest of this run.
+                        self.spend.unenforced_allowed = true;
+                    }
                     if matches!(spend, spending::Spend::UnknownTurn { .. }) {
                         self.spend.unaccounted = false;
                         // The same AI's requests can't be priced this turn either: allowed with it.
@@ -2301,13 +2328,48 @@ impl Worker {
                 match &e {
                     AgentEvent::TextDelta { text } => reply.push_str(text),
                     // Our own loop asks before tools that need consent. The Build tools are the
-                    // builder's job (they apply the approval policy themselves); nothing else runs.
-                    AgentEvent::ConsentNeeded { call_id, tool, .. } => {
+                    // builder's job (they apply the approval policy themselves); anything else,
+                    // such as a plugin's tool, follows the project's "Other tools" approval:
+                    // Ask puts a card in front of the person, as a coding-agent build does through
+                    // our MCP server (#1938).
+                    AgentEvent::ConsentNeeded { call_id, tool, explanation, .. } => {
+                        use craft_anything_engine::workspace::{ActionKind, Approval};
+                        let other = ActionKind::OtherTools;
+                        let auto_mode = self.engine.session().settings.auto_mode;
                         if self.engine.registry().get(tool).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build) {
                             agent.answer_consent(call_id, true);
                         } else {
-                            // Nobody was asked: say so, or the model invents a reason (#1938).
-                            agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}."));
+                            // The choice as saved now: the person may have changed it during this
+                            // turn, and this run's copy of the project is older.
+                            match Workspace::open(&ws.root).map(|w| w.manifest) {
+                                Err(_) => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}.")),
+                                Ok(saved) => {
+                                    let chosen = saved.approvals.contains_key(&other);
+                                    let remembered = saved.allowed_actions.contains(&format!("tool:{tool}"));
+                                    match saved.approval(other, auto_mode) {
+                                        Approval::Allow => agent.answer_consent(call_id, true),
+                                        // Auto mode's default doesn't undo a tool the person always allowed here.
+                                        Approval::Refuse if chosen || !remembered => {
+                                            let why = craft_anything_engine::tools::interaction_tools::refusal(other, chosen);
+                                            agent.refuse_consent(call_id, &format!("{tool}: {why}"));
+                                        }
+                                        Approval::Refuse | Approval::Ask => {
+                                            let (engine, stop) = (self.engine.clone(), self.stop.clone());
+                                            match craft_anything_engine::inbox::ask_consent(&engine, tool, explanation, &|| stop.is_cancelled(), &mut || {
+                                                self.relay_inbox()
+                                            }) {
+                                                Ok(Some(true)) => agent.answer_consent(call_id, true),
+                                                Ok(Some(false)) if stop.is_cancelled() => {
+                                                    agent.refuse_consent(call_id, &format!("{tool}: the build was stopped before the person answered."))
+                                                }
+                                                Ok(Some(false)) => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_CONSENT_DECLINED}")),
+                                                // Nobody was asked: say so, or the model invents a reason.
+                                                _ => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}.")),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     // Decided on the tool's own id (its CLI and `mcp__…__` names included).
@@ -2550,9 +2612,13 @@ fn run_outcome(result: Result<Result<String, ToolError>, Box<dyn std::any::Any +
 }
 
 /// What a builder on an API model is told when it calls a tool that needs consent outside the
-/// Build tools: the build refuses those itself, without asking the person (#1938).
-pub const BUILD_REFUSES_CONSENT: &str = "Nobody was asked: a build doesn't run tools that need the person's consent, so this one didn't run. \
+/// Build tools and the person couldn't be asked (the run has no inbox, or asking failed).
+pub const BUILD_REFUSES_CONSENT: &str = "Nobody was asked: this run couldn't ask the person for consent, so this tool didn't run. \
 For a plugin's tool, the plugin's `consent` setting in the person's config.toml decides whether it needs consent";
+
+/// What a builder is told when the person was asked and didn't allow it: a no, or no answer in time.
+pub const BUILD_CONSENT_DECLINED: &str =
+    "the person declined this action, or didn't answer in time. Continue without it, or explain why it's needed and ask again.";
 
 /// Checks in a row that may find the build not working before the run stops and asks for a new
 /// request. Each "Try again" used to start another `max_rounds` of checks, with nothing counting
@@ -2743,6 +2809,22 @@ pub fn builder_backend(cfg: &crate::AiConfig, named: Option<&str>) -> Result<cra
                 .with_remediation("Turn it on in Settings → AI, or choose another backend for this build."));
         }
         return Ok(entry.clone());
+    }
+    if cfg.local_first {
+        // The first candidate that answers, in `builder_candidates` order. A named builder never
+        // gets here: it is returned above, or refused, without a reachability check.
+        let candidates = cfg.builder_candidates();
+        if let Some(b) = candidates.iter().find(|b| crate::backend_reachable(b)) {
+            return Ok((*b).clone());
+        }
+        if candidates.is_empty() {
+            return Err(ToolError::new(ErrorCode::BadSettings, "local_first is on and no local AI server is set up to build with.")
+                .with_remediation("Add a local server (Lemonade, LM Studio) in Settings → AI, or name a builder in [ai.roles] or [ai] fallback_chain."));
+        }
+        // None answered: say so instead of starting a builder that did not answer.
+        let names = candidates.iter().map(|b| b.config.name.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(ToolError::new(ErrorCode::BadSettings, format!("local_first is on, and none of these answered: {names}."))
+            .with_remediation("Start a local server (Lemonade, LM Studio), or name a builder for this build."));
     }
     cfg.backend_for(Role::Builder)
         .or_else(|| cfg.enabled().find(|b| b.config.kind == BackendKind::AgentCli))

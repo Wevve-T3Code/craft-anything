@@ -13,10 +13,14 @@
 //! - Six guided prompts with argument completion.
 //! - Tools that run code or change a device return `consent_required` so the client's own
 //!   approval flow decides, unless the server was started with `--allow-run`.
+//! - With automation roots set ([`ServerOptions::roots`]), a call whose file paths are outside them is
+//!   refused before anything runs (see `automation.rs`). `craft-anything-cli mcp` always sets them.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod automation;
 pub mod prompts;
 
+use craft_anything_engine::automation::AutomationRoots;
 use craft_anything_engine::tools::investigation_tools;
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Effects, Engine, Progress, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError, is_evidence_id};
@@ -67,6 +71,10 @@ pub struct ServerOptions {
     pub allow_web: bool,
     /// Allow website capture tools (`web_site_capture`, `web_page_states_capture`) in restricted mode.
     pub allow_capture: bool,
+    /// The folders a tool call may read and write. `None` checks nothing, so it is for in-process
+    /// use and tests only: `craft-anything-cli mcp` requires the roots (rule 18) and always sets them,
+    /// and the check applies whatever restricted mode says.
+    pub roots: Option<AutomationRoots>,
     pub max_response_bytes: usize,
     /// Lower the budget for a client known to take less (Claude Code), from its name in
     /// `initialize`. Off when the budget was set explicitly.
@@ -92,6 +100,7 @@ impl Default for ServerOptions {
             restricted: false,
             allow_web: false,
             allow_capture: false,
+            roots: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             budget_for_client: true,
         }
@@ -565,6 +574,16 @@ impl Server {
         if let Some(err) = self.restricted_refusal(name) {
             return Err(err);
         }
+        // Before the consent prompt and before any tool runs: a path outside the roots never gets to
+        // ask the person or to start.
+        if let Some(roots) = &self.opts.roots {
+            let registry = self.engine.registry();
+            // A retained evidence reference can make a tool re-read the file it recorded, so the
+            // boundary resolves it through the session and checks that file too.
+            // The stored links come with the record: they are references the boundary follows too.
+            let recorded = |id: &str| self.engine.session().resolve_evidence(id).ok().map(|ev| (ev.operation, ev.params, ev.links));
+            automation::check_arguments(roots, registry.get(registry.canonical(name).unwrap_or(name)), &args, Some(&recorded))?;
+        }
         let args = self.restricted_args(name, args)?;
         // A tool from a toolset that isn't enabled yet: enable it rather than refusing.
         if let Some(spec) = self.engine.registry().get(name)
@@ -606,34 +625,8 @@ impl Server {
 
     /// Ask the person (through the session's inbox) to allow one consent-gated call. `None` when
     /// there is no inbox.
-    ///
-    /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
-    /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
-    /// about again (#563: it was asked every time, whatever was chosen).
     fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Result<Option<bool>, ToolError> {
-        let Some(dir) = self.engine.session().ext.get::<craft_anything_engine::inbox::InboxDir>() else { return Ok(None) };
-        let inbox = craft_anything_engine::inbox::Inbox::new(dir.0.clone());
-        let kind = format!("tool:{name}");
-        let mut project = dir.0.parent().and_then(|root| craft_anything_engine::workspace::Workspace::open(root).ok());
-        if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
-            return Ok(Some(true));
-        }
-        let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
-        let id = inbox.post(craft_anything_engine::inbox::RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone()))?;
-        let answer = inbox.try_wait(&id, Duration::from_secs(30 * 60), &|| token.is_cancelled())?;
-        let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
-        if allowed
-            && answer.is_some_and(|a| a.always)
-            && let Some(p) = project.as_mut()
-            && let Err(error) = p.set_person(|m| {
-                if !m.allowed_actions.contains(&kind) {
-                    m.allowed_actions.push(kind);
-                }
-            })
-        {
-            craft_anything_engine::feed::note_approval_not_saved(p, &error);
-        }
-        Ok(Some(allowed))
+        craft_anything_engine::inbox::ask_consent(&self.engine, name, why, &|| token.is_cancelled(), &mut || {})
     }
 
     fn success_body(&self, name: &str, out: &ToolOutput) -> Value {
